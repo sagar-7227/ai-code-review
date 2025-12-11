@@ -1,0 +1,25 @@
+   server:
+  port: 8080
+
+github:
+  app:
+    token: GITHUB_PERSONAL_ACCESS_OR_APP_TOKEN
+    webhook-secret: YOUR_WEBHOOK_SECRET
+
+openai:
+  api-key: OPENAI_API_KEY
+  model: gpt-4o-mini
+  base-url: https://api.openai.com/v1/chat/completions
+
+spring:
+  application:
+    name: demo
+  datasource:
+    url: jdbc:postgresql://localhost:5432/postgres
+    username: postgres
+    password: admin
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+
