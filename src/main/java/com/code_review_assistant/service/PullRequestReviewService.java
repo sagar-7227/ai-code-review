@@ -14,6 +14,7 @@ import com.code_review_assistant.repository.ReviewRepository;
 import com.code_review_assistant.util.DiffSplitter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -31,6 +32,7 @@ public class PullRequestReviewService {
     private final GitHubClient gitHubClient;
     private final LlmClient llmClient;
 
+    @Async
     public void handlePullRequestEvent(GitHubPullRequestEvent event) {
 
         String repoFullName = event.getRepository().getFull_name();
