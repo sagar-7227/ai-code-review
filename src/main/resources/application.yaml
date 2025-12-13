@@ -9,7 +9,7 @@ github:
 openai:
   api-key: ${OPENAI_KEY}
   model: gpt-4o-mini
-  base-url: https://api.openai.com/v1/chat/completions
+  base-url: https://api.openai.com
 
 spring:
   application:

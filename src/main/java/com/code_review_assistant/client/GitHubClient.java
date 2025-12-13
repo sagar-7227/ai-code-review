@@ -26,7 +26,7 @@ public class GitHubClient {
                 .build();
 
         return client.get()
-                .uri("/repos/{repo}/pulls/{number}", repoFullName, prNumber)
+                .uri("/repos/" + repoFullName + "/pulls/" + prNumber)
                 .retrieve()
                 .bodyToMono(String.class)
                 .block();
@@ -49,7 +49,7 @@ public class GitHubClient {
         );
 
         client.post()
-                .uri("/repos/{repo}/pulls/{number}/reviews", repoFullName, prNumber)
+                .uri("/repos/" + repoFullName + "/pulls/" + prNumber + "/reviews")
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body)
                 .retrieve()

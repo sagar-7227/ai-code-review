@@ -41,6 +41,13 @@ public class PullRequestReviewService {
 
         String diff = gitHubClient.fetchPullRequestDiff(repoFullName, prNumber);
 
+        if (diff.contains("Binary files")) {
+            // skip binary diffs to avoid exploding token count
+            diff = diff.lines()
+                    .filter(line -> !line.contains("Binary files"))
+                    .reduce("", (a, b) -> a + "\n" + b);
+        }
+
         LLMReviewRequest llmRequest = LLMReviewRequest.builder()
                 .repository(repoFullName)
                 .branch(event.getPull_request().getHead().getRef())

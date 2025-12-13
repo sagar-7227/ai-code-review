@@ -3,14 +3,20 @@ package com.code_review_assistant.client;
 import com.code_review_assistant.dto.LLMReviewRequest;
 import com.code_review_assistant.dto.ReviewComment;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
+import reactor.util.retry.Retry;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class OpenAiLlmClient implements LlmClient {
@@ -28,68 +34,72 @@ public class OpenAiLlmClient implements LlmClient {
 
     @Override
     public List<ReviewComment> generateReviewComments(LLMReviewRequest request) {
-        String systemPrompt = """
-                You are a senior Java code reviewer. 
-                Review the following diff and return JSON array of comments.
-                Each comment has: filePath, lineNumber, severity(INFO|WARN|ERROR), category, commentText.
-                Be concise and focus on correctness, performance and readability.
-                """;
 
-        String userContent = "Repository: " + request.getRepository() + "\n"
-                + "Branch: " + request.getBranch() + "\n"
-                + "Author: " + request.getAuthor() + "\n"
-                + "Guidelines: " + String.join(", ", request.getGuidelines()) + "\n"
-                + "Diff:\n" + request.getDiff();
+        String systemPrompt = """
+            You are a senior Java code reviewer.
+            Review the diff and produce JSON: filePath, lineNumber, severity, category, commentText.
+            Focus on correctness, performance, readability.
+            """;
+
+        String userPrompt =
+                "Repository: " + request.getRepository() + "\n" +
+                        "Branch: " + request.getBranch() + "\n" +
+                        "Author: " + request.getAuthor() + "\n" +
+                        "Guidelines: " + String.join(", ", request.getGuidelines()) + "\n" +
+                        "Diff:\n" + request.getDiff();
 
         WebClient client = webClientBuilder.baseUrl(baseUrl).build();
 
-        // Define request body according to OpenAI Chat Completion spec
-        var response = client.post()
-                .uri("")
+        var body = Map.of(
+                "model", model,
+                "response_format", Map.of(
+                        "type", "json_schema",
+                        "json_schema", Map.of(
+                                "name", "code_review",
+                                "schema", Map.of(
+                                        "type", "object",
+                                        "properties", Map.of(
+                                                "comments", Map.of(
+                                                        "type", "array",
+                                                        "items", Map.of(
+                                                                "type", "object",
+                                                                "properties", Map.of(
+                                                                        "filePath", Map.of("type", "string"),
+                                                                        "lineNumber", Map.of("type", "integer"),
+                                                                        "severity", Map.of("type", "string"),
+                                                                        "category", Map.of("type", "string"),
+                                                                        "commentText", Map.of("type", "string")
+                                                                ),
+                                                                "required", List.of("filePath", "lineNumber", "severity", "category", "commentText")
+                                                        )
+                                                )
+                                        ),
+                                        "required", List.of("comments")
+                                )
+                        )
+                ),
+                "messages", List.of(
+                        Map.of("role", "system", "content", systemPrompt),
+                        Map.of("role", "user", "content", userPrompt)
+                )
+        );
+
+        log.info("body sent to open-ai:{}",body);
+
+        String rawResponse = client.post()
+                .uri("/v1/chat/completions")
                 .contentType(MediaType.APPLICATION_JSON)
                 .headers(h -> h.setBearerAuth(apiKey))
-                .bodyValue("""
-                    {
-                      "model": "%s",
-                      "response_format": { "type": "json_schema",
-                                            "json_schema": {
-                                               "name": "code_review",
-                                               "schema": {
-                                                 "type": "object",
-                                                 "properties": {
-                                                   "comments": {
-                                                     "type": "array",
-                                                     "items": {
-                                                       "type": "object",
-                                                       "properties": {
-                                                         "filePath": { "type": "string" },
-                                                         "lineNumber": { "type": "integer" },
-                                                         "severity": { "type": "string" },
-                                                         "category": { "type": "string" },
-                                                         "commentText": { "type": "string" }
-                                                       },
-                                                       "required": ["filePath", "lineNumber", "severity", "category", "commentText"]
-                                                     }
-                                                   }
-                                                 },
-                                                 "required": ["comments"]
-                                               }
-                                            }
-                                          },
-                      "messages": [
-                        { "role": "system", "content": %s },
-                        { "role": "user", "content": %s }
-                      ]
-                    }
-                    """.formatted(escape(model), toJsonString(systemPrompt), toJsonString(userContent)))
+                .bodyValue(body)
                 .retrieve()
                 .bodyToMono(String.class)
+                .retryWhen(
+                        Retry.backoff(3, Duration.ofSeconds(1))
+                                .filter(ex -> ex instanceof WebClientResponseException.TooManyRequests)
+                )
                 .block();
 
-        // Parse response JSON -> List<ReviewComment>
-        // For brevity, assume `comments` is extracted via ObjectMapper
-        // TODO: implement proper parsing logic
-        return new ArrayList<>();
+        return new ArrayList<>(); // placeholder
     }
 
     // helper to JSON-escape
