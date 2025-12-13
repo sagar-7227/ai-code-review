@@ -1,10 +1,10 @@
 package com.code_review_assistant.dto;
 
-import lombok.Builder;
-import lombok.Data;
+import lombok.*;
 
 @Data
-@Builder
+@NoArgsConstructor
+@AllArgsConstructor
 public class ReviewComment {
     private String filePath;
     private Integer lineNumber;

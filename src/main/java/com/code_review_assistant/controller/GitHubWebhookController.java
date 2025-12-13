@@ -24,9 +24,6 @@ public class GitHubWebhookController {
             @RequestHeader(value = "X-Hub-Signature-256", required = false) String signature,
             @RequestBody String payloadRaw) {
 
-        // TODO: implement real HMAC SHA256 validation
-        // For MVP, skip signature validation or just log it.
-
         // Deserialize payload manually to DTO
         GitHubPullRequestEvent event = JsonUtil.fromJson(payloadRaw, GitHubPullRequestEvent.class);
 

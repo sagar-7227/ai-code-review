@@ -1,16 +1,25 @@
 package com.code_review_assistant.dto;
 
-import lombok.Builder;
+import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.NoArgsConstructor;
 
 import java.util.List;
 
 @Data
-@Builder
 public class LLMReviewRequest {
+
     private String repository;
     private String branch;
     private String author;
-    private String diff;          // unified diff for PR
-    private List<String> guidelines;
+
+    private List<FileChunk> chunks;
+
+    @Data
+    @AllArgsConstructor
+    @NoArgsConstructor
+    public static class FileChunk {
+        private String filePath;
+        private String diff;
+    }
 }

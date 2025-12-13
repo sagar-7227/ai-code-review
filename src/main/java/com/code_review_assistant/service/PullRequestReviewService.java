@@ -11,15 +11,16 @@ import com.code_review_assistant.model.ReviewEntity;
 import com.code_review_assistant.repository.PullRequestRepository;
 import com.code_review_assistant.repository.ReviewCommentRepository;
 import com.code_review_assistant.repository.ReviewRepository;
+import com.code_review_assistant.util.DiffSplitter;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.stream.Collectors;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class PullRequestReviewService {
@@ -31,6 +32,7 @@ public class PullRequestReviewService {
     private final LlmClient llmClient;
 
     public void handlePullRequestEvent(GitHubPullRequestEvent event) {
+
         String repoFullName = event.getRepository().getFull_name();
         int prNumber = event.getPull_request().getNumber();
         Long providerPrId = event.getPull_request().getId();
@@ -39,30 +41,32 @@ public class PullRequestReviewService {
                 .findByProviderPrIdAndRepositoryFullName(providerPrId, repoFullName)
                 .orElseGet(() -> createPullRequestEntity(event, repoFullName, providerPrId));
 
-        String diff = gitHubClient.fetchPullRequestDiff(repoFullName, prNumber);
+        log.info("📥 Fetching diff for PR {}/{}", repoFullName, prNumber);
+        String fullDiff = gitHubClient.fetchPullRequestDiff(repoFullName, prNumber);
 
-        if (diff.contains("Binary files")) {
-            // skip binary diffs to avoid exploding token count
-            diff = diff.lines()
-                    .filter(line -> !line.contains("Binary files"))
-                    .reduce("", (a, b) -> a + "\n" + b);
-        }
+        // Remove binary diffs to avoid huge tokens
+        fullDiff = fullDiff.lines()
+                .filter(line -> !line.contains("Binary files"))
+                .collect(Collectors.joining("\n"));
 
-        LLMReviewRequest llmRequest = LLMReviewRequest.builder()
-                .repository(repoFullName)
-                .branch(event.getPull_request().getHead().getRef())
-                .author(event.getPull_request().getUser().getLogin())
-                .diff(diff)
-                .guidelines(List.of(
-                        "Use clean code principles",
-                        "Avoid N+1 queries",
-                        "Use Optional carefully",
-                        "Avoid unnecessary object creation"
-                ))
-                .build();
+        log.info("🔍 Splitting diff into chunks per file...");
+        List<DiffSplitter.FileDiff> fileChunks = DiffSplitter.splitIntoFiles(fullDiff);
 
+        // Build LLM request
+        LLMReviewRequest llmRequest = new LLMReviewRequest();
+        llmRequest.setRepository(repoFullName);
+        llmRequest.setAuthor(event.getPull_request().getUser().getLogin());
+        llmRequest.setBranch(event.getPull_request().getHead().getRef());
+        llmRequest.setChunks(
+                fileChunks.stream()
+                        .map(c -> new LLMReviewRequest.FileChunk(c.getFilePath(), c.getDiffContent()))
+                        .toList()
+        );
+
+        log.info("🤖 Sending {} file chunks to LLM for review…", llmRequest.getChunks().size());
         List<ReviewComment> comments = llmClient.generateReviewComments(llmRequest);
 
+        log.info("💾 Saving {} review comments to database", comments.size());
         ReviewEntity review = ReviewEntity.builder()
                 .pullRequestId(prEntity.getId())
                 .modelName("gpt-4o-mini")
@@ -82,9 +86,10 @@ public class PullRequestReviewService {
                         .commentText(c.getCommentText())
                         .build())
                 .toList();
+
         reviewCommentRepository.saveAll(commentEntities);
 
-        // prepare payload for GitHub
+        // Create GitHub comment payload
         List<Map<String, Object>> commentsPayload = comments.stream()
                 .map(c -> {
                     Map<String, Object> m = new HashMap<>();
@@ -93,14 +98,17 @@ public class PullRequestReviewService {
                     m.put("body", c.getCommentText());
                     return m;
                 })
-                .collect(Collectors.toList());
+                .toList();
 
+        log.info("📤 Posting review to GitHub with {} comments…", comments.size());
         gitHubClient.postReviewComments(
                 repoFullName,
                 prNumber,
                 review.getSummary(),
                 commentsPayload
         );
+
+        log.info("✅ Review completed successfully.");
     }
 
     private PullRequestEntity createPullRequestEntity(GitHubPullRequestEvent event,

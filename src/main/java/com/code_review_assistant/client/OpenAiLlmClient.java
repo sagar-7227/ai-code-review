@@ -12,102 +12,95 @@ import org.springframework.web.reactive.function.client.WebClientResponseExcepti
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class OpenAiLlmClient implements LlmClient {
 
-    @Value("${openai.api-key}")
-    private String apiKey;
-
-    @Value("${openai.model}")
-    private String model;
+    private final WebClient.Builder webClientBuilder;
 
     @Value("${openai.base-url}")
     private String baseUrl;
 
-    private final WebClient.Builder webClientBuilder;
+    @Value("${openai.api-key}")
+    private String apiKey;
+
+    @Value("${openai.model:gpt-4o-mini}")
+    private String model;
+
+    private static final int MAX_DIFF_LENGTH = 8000; // safe per-request cap
 
     @Override
     public List<ReviewComment> generateReviewComments(LLMReviewRequest request) {
 
-        String systemPrompt = """
-            You are a senior Java code reviewer.
-            Review the diff and produce JSON: filePath, lineNumber, severity, category, commentText.
-            Focus on correctness, performance, readability.
-            """;
+        WebClient client = webClientBuilder
+                .baseUrl(baseUrl)
+                .defaultHeader("Authorization", "Bearer " + apiKey)
+                .build();
 
-        String userPrompt =
-                "Repository: " + request.getRepository() + "\n" +
-                        "Branch: " + request.getBranch() + "\n" +
-                        "Author: " + request.getAuthor() + "\n" +
-                        "Guidelines: " + String.join(", ", request.getGuidelines()) + "\n" +
-                        "Diff:\n" + request.getDiff();
+        List<ReviewComment> finalComments = new ArrayList<>();
 
-        WebClient client = webClientBuilder.baseUrl(baseUrl).build();
+        for (LLMReviewRequest.FileChunk chunk : request.getChunks()) {
 
-        var body = Map.of(
-                "model", model,
-                "response_format", Map.of(
-                        "type", "json_schema",
-                        "json_schema", Map.of(
-                                "name", "code_review",
-                                "schema", Map.of(
-                                        "type", "object",
-                                        "properties", Map.of(
-                                                "comments", Map.of(
-                                                        "type", "array",
-                                                        "items", Map.of(
-                                                                "type", "object",
-                                                                "properties", Map.of(
-                                                                        "filePath", Map.of("type", "string"),
-                                                                        "lineNumber", Map.of("type", "integer"),
-                                                                        "severity", Map.of("type", "string"),
-                                                                        "category", Map.of("type", "string"),
-                                                                        "commentText", Map.of("type", "string")
-                                                                ),
-                                                                "required", List.of("filePath", "lineNumber", "severity", "category", "commentText")
-                                                        )
-                                                )
-                                        ),
-                                        "required", List.of("comments")
-                                )
+            String safeDiff = chunk.getDiff();
+            if (safeDiff.length() > MAX_DIFF_LENGTH) {
+                safeDiff = safeDiff.substring(0, MAX_DIFF_LENGTH) + "\n...TRUNCATED...";
+            }
+
+            log.info("🔍 Sending diff for file {} ({} chars)", chunk.getFilePath(), safeDiff.length());
+
+            var body = Map.of(
+                    "model", model,
+                    "response_format", Map.of("type", "json_object"),
+                    "messages", List.of(
+                            Map.of("role", "system", "content",
+                                    "You are a senior Java code reviewer. Return JSON with: filePath, lineNumber, severity, category, commentText."),
+                            Map.of("role", "user", "content",
+                                    "File: " + chunk.getFilePath() + "\nDiff:\n" + safeDiff)
+                    )
+            );
+
+            try {
+                Map<String, Object> json = client.post()
+                        .uri("/v1/chat/completions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(body)
+                        .retrieve()
+                        .bodyToMono(Map.class)
+                        .retryWhen(
+                                Retry.fixedDelay(4, Duration.ofSeconds(3))
+                                        .filter(ex -> ex instanceof WebClientResponseException.TooManyRequests)
+                                        .doBeforeRetry(sig -> log.warn("Retrying due to 429 for file {} attempt {}",
+                                                chunk.getFilePath(), sig.totalRetries() + 1))
                         )
-                ),
-                "messages", List.of(
-                        Map.of("role", "system", "content", systemPrompt),
-                        Map.of("role", "user", "content", userPrompt)
-                )
-        );
+                        .block();
 
-        log.info("body sent to open-ai:{}",body);
+                Map<String, Object> choices0 = (Map<String, Object>) ((List<?>) json.get("choices")).get(0);
+                Map<String, Object> message = (Map<String, Object>) choices0.get("message");
+                Map<String, Object> content = (Map<String, Object>) message.get("content");
 
-        String rawResponse = client.post()
-                .uri("/v1/chat/completions")
-                .contentType(MediaType.APPLICATION_JSON)
-                .headers(h -> h.setBearerAuth(apiKey))
-                .bodyValue(body)
-                .retrieve()
-                .bodyToMono(String.class)
-                .retryWhen(
-                        Retry.backoff(3, Duration.ofSeconds(1))
-                                .filter(ex -> ex instanceof WebClientResponseException.TooManyRequests)
-                )
-                .block();
+                List<Map<String, Object>> comments = (List<Map<String, Object>>) content.get("comments");
 
-        return new ArrayList<>(); // placeholder
-    }
+                if (comments != null) {
+                    for (Map<String, Object> c : comments) {
+                        ReviewComment rc = new ReviewComment(
+                                (String) c.get("filePath"),
+                                ((Number) c.get("lineNumber")).intValue(),
+                                (String) c.get("severity"),
+                                (String) c.get("category"),
+                                (String) c.get("commentText")
+                        );
+                        finalComments.add(rc);
+                    }
+                }
 
-    // helper to JSON-escape
-    private String toJsonString(String s) {
-        return "\"" + s.replace("\"", "\\\"").replace("\n", "\\n") + "\"";
-    }
+            } catch (Exception e) {
+                log.error("❌ LLM failed for file {} : {}", chunk.getFilePath(), e.getMessage());
+            }
+        }
 
-    private String escape(String s) {
-        return s.replace("\"", "\\\"");
+        return finalComments;
     }
 }
