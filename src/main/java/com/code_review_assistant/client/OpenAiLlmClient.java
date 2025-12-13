@@ -2,6 +2,7 @@ package com.code_review_assistant.client;
 
 import com.code_review_assistant.dto.LLMReviewRequest;
 import com.code_review_assistant.dto.ReviewComment;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -20,6 +21,7 @@ import java.util.*;
 public class OpenAiLlmClient implements LlmClient {
 
     private final WebClient.Builder webClientBuilder;
+    private final ObjectMapper mapper = new ObjectMapper();
 
     @Value("${openai.base-url}")
     private String baseUrl;
@@ -30,7 +32,7 @@ public class OpenAiLlmClient implements LlmClient {
     @Value("${openai.model:gpt-4o-mini}")
     private String model;
 
-    private static final int MAX_DIFF_LENGTH = 8000; // safe per-request cap
+    private static final int MAX_DIFF_LENGTH = 8000;
 
     @Override
     public List<ReviewComment> generateReviewComments(LLMReviewRequest request) {
@@ -42,6 +44,7 @@ public class OpenAiLlmClient implements LlmClient {
 
         List<ReviewComment> finalComments = new ArrayList<>();
 
+
         for (LLMReviewRequest.FileChunk chunk : request.getChunks()) {
 
             String safeDiff = chunk.getDiff();
@@ -51,19 +54,20 @@ public class OpenAiLlmClient implements LlmClient {
 
             log.info("🔍 Sending diff for file {} ({} chars)", chunk.getFilePath(), safeDiff.length());
 
-            var body = Map.of(
+            Map<String, Object> body = Map.of(
                     "model", model,
                     "response_format", Map.of("type", "json_object"),
                     "messages", List.of(
                             Map.of("role", "system", "content",
-                                    "You are a senior Java code reviewer. Return JSON with: filePath, lineNumber, severity, category, commentText."),
+                                    "You are a senior Java code reviewer. Return ONLY JSON with: comments:[{filePath,lineNumber,severity,category,commentText}]."),
                             Map.of("role", "user", "content",
                                     "File: " + chunk.getFilePath() + "\nDiff:\n" + safeDiff)
                     )
             );
 
             try {
-                Map<String, Object> json = client.post()
+
+                Map response = client.post()
                         .uri("/v1/chat/completions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .bodyValue(body)
@@ -77,22 +81,34 @@ public class OpenAiLlmClient implements LlmClient {
                         )
                         .block();
 
-                Map<String, Object> choices0 = (Map<String, Object>) ((List<?>) json.get("choices")).get(0);
-                Map<String, Object> message = (Map<String, Object>) choices0.get("message");
-                Map<String, Object> content = (Map<String, Object>) message.get("content");
+                if (response == null) {
+                    log.error("❌ Null response from OpenAI for file {}", chunk.getFilePath());
+                    continue;
+                }
 
-                List<Map<String, Object>> comments = (List<Map<String, Object>>) content.get("comments");
+                // Extract content string
+                Map choice = (Map)((List)response.get("choices")).get(0);
+                Map message = (Map) choice.get("message");
+
+                String contentString = (String) message.get("content");
+                if (contentString == null) {
+                    log.error("❌ No 'content' returned for file {}", chunk.getFilePath());
+                    continue;
+                }
+
+                // Parse JSON string into a Map
+                Map contentObj = mapper.readValue(contentString, Map.class);
+                List<Map<String, Object>> comments = (List<Map<String, Object>>) contentObj.get("comments");
 
                 if (comments != null) {
                     for (Map<String, Object> c : comments) {
-                        ReviewComment rc = new ReviewComment(
-                                (String) c.get("filePath"),
-                                ((Number) c.get("lineNumber")).intValue(),
-                                (String) c.get("severity"),
-                                (String) c.get("category"),
-                                (String) c.get("commentText")
-                        );
-                        finalComments.add(rc);
+                        finalComments.add(new ReviewComment(
+                                (String) c.getOrDefault("filePath", chunk.getFilePath()),
+                                ((Number) c.getOrDefault("lineNumber", 0)).intValue(),
+                                (String) c.getOrDefault("severity", "INFO"),
+                                (String) c.getOrDefault("category", "general"),
+                                (String) c.getOrDefault("commentText", "")
+                        ));
                     }
                 }
 
