@@ -44,7 +44,6 @@ public class PullRequestReviewService {
         log.info("📥 Fetching diff for PR {}/{}", repoFullName, prNumber);
         String fullDiff = gitHubClient.fetchPullRequestDiff(repoFullName, prNumber);
 
-        // Remove binary diffs to avoid huge tokens
         fullDiff = fullDiff.lines()
                 .filter(line -> !line.contains("Binary files"))
                 .collect(Collectors.joining("\n"));
@@ -63,10 +62,10 @@ public class PullRequestReviewService {
                         .toList()
         );
 
-        log.info("🤖 Sending {} file chunks to LLM for review…", llmRequest.getChunks().size());
+        log.info("🤖 Sending {} file chunks to LLM…", llmRequest.getChunks().size());
         List<ReviewComment> comments = llmClient.generateReviewComments(llmRequest);
 
-        log.info("💾 Saving {} review comments to database", comments.size());
+        log.info("💾 Saving {} comments to DB", comments.size());
         ReviewEntity review = ReviewEntity.builder()
                 .pullRequestId(prEntity.getId())
                 .modelName("gpt-4o-mini")
@@ -89,18 +88,38 @@ public class PullRequestReviewService {
 
         reviewCommentRepository.saveAll(commentEntities);
 
-        // Create GitHub comment payload
-        List<Map<String, Object>> commentsPayload = comments.stream()
-                .map(c -> {
-                    Map<String, Object> m = new HashMap<>();
-                    m.put("path", c.getFilePath());
-                    m.put("position", c.getLineNumber());
-                    m.put("body", c.getCommentText());
-                    return m;
-                })
-                .toList();
+        // Convert lineNumber → GitHub diff position
+        List<Map<String, Object>> commentsPayload = new ArrayList<>();
 
-        log.info("📤 Posting review to GitHub with {} comments…", comments.size());
+        for (ReviewComment comment : comments) {
+
+            DiffSplitter.FileDiff fileDiff = fileChunks.stream()
+                    .filter(f -> f.getFilePath().equals(comment.getFilePath()))
+                    .findFirst()
+                    .orElse(null);
+
+            if (fileDiff == null) {
+                log.warn("⚠ No matching diff found for file {}", comment.getFilePath());
+                continue;
+            }
+
+            Integer position = findPositionInDiff(fileDiff.getDiffContent(), comment.getLineNumber());
+
+            if (position == null) {
+                log.warn("⚠ Unable to map line {} → diff position for file {}",
+                        comment.getLineNumber(), comment.getFilePath());
+                continue;
+            }
+
+            Map<String, Object> payload = new HashMap<>();
+            payload.put("path", comment.getFilePath());
+            payload.put("position", position);
+            payload.put("body", comment.getCommentText());
+
+            commentsPayload.add(payload);
+        }
+
+        log.info("📤 Posting {} inline comments to GitHub…", commentsPayload.size());
         gitHubClient.postReviewComments(
                 repoFullName,
                 prNumber,
@@ -111,9 +130,51 @@ public class PullRequestReviewService {
         log.info("✅ Review completed successfully.");
     }
 
+    /**
+     * Convert actual line number → GitHub diff position.
+     */
+    private Integer findPositionInDiff(String diff, int targetNewLine) {
+
+        int position = 0;
+        int currentNewLine = 0;
+
+        for (String line : diff.split("\n")) {
+
+            if (line.startsWith("@@")) {
+                // parse hunk header: @@ -a,b +c,d @@
+                String[] parts = line.split(" ");
+                String newRange = parts[2]; // e.g. "+14,7"
+
+                String[] nums = newRange.substring(1).split(",");
+                currentNewLine = Integer.parseInt(nums[0]); // new file starting line
+
+                position = 0;
+                continue;
+            }
+
+            if (line.startsWith("+") || line.startsWith(" ")) {
+                position++;
+
+                if (currentNewLine == targetNewLine) {
+                    return position;
+                }
+
+                currentNewLine++;
+            }
+
+            // "-" is deletion → diff position increments but not new file line
+            if (line.startsWith("-")) {
+                position++;
+            }
+        }
+
+        return null;
+    }
+
     private PullRequestEntity createPullRequestEntity(GitHubPullRequestEvent event,
                                                       String repoFullName,
                                                       Long providerPrId) {
+
         PullRequestEntity entity = PullRequestEntity.builder()
                 .providerPrId(providerPrId)
                 .repositoryFullName(repoFullName)
@@ -123,6 +184,7 @@ public class PullRequestReviewService {
                 .createdAt(Instant.now())
                 .updatedAt(Instant.now())
                 .build();
+
         return pullRequestRepository.save(entity);
     }
 }
